@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>여행 계획</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    .remove-place { display: inline-block; width: auto; padding: .2rem .55rem; margin: 0 0 .25rem .5rem; }
+    #map { height: 22rem; border-radius: .75rem; }
+    body { margin: 0; background: #eef5f2; color: #16342d; font: 1rem system-ui, sans-serif; }
+    main { box-sizing: border-box; max-width: 34rem; margin: 2rem auto; padding: 2rem; background: white; border-radius: 1rem; }
+    label, input, button { display: block; }
+    label { margin-bottom: .5rem; }
+    input, button { box-sizing: border-box; width: 100%; padding: .75rem; border-radius: .5rem; font: inherit; }
+    input { border: 1px solid #6b817a; }
+    input + label { margin-top: 1rem; }
+    button { margin-top: 1rem; border: 0; background: #12604c; color: white; cursor: pointer; }
+    output { display: block; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>여행 계획</h1>
+    <form id="trip-form">
+      <label for="destination">어디로 여행 가세요?</label>
+      <input id="destination" name="destination" placeholder="예: 제주도" required>
+      <label for="departure">언제 출발하세요?</label>
+      <input id="departure" name="departure" type="date" required>
+      <label for="days">며칠 동안 여행하세요?</label>
+      <input id="days" name="days" type="number" min="1" max="30" placeholder="예: 3" required>
+      <label for="people">몇 명이 가세요?</label>
+      <input id="people" name="people" type="number" min="1" placeholder="예: 2" required>
+      <label for="budget">전체 예산 (원)</label>
+      <input id="budget" name="budget" type="number" min="0" placeholder="예: 400000" required>
+      <label for="theme">어떤 여행을 좋아하세요?</label>
+      <input id="theme" name="theme" placeholder="예: 맛집과 바다" required>
+      <button>여행 일정 만들기</button>
+    </form>
+    <output id="result" for="destination departure days people budget theme" aria-live="polite"></output>
+    <h2 id="progress-title" hidden>진행 로그</h2>
+    <ol id="progress" role="log" aria-labelledby="progress-title"></ol>
+    <p id="suggestion" role="status"></p>
+    <p id="place-status" role="status"></p>
+    <section id="schedule" aria-label="날짜별 일정"></section>
+    <div id="map" aria-label="검색된 장소 지도" hidden></div>
+    <ul id="sources"></ul>
+  </main>
+  <script>
+    const form = document.querySelector('#trip-form');
+    const result = document.querySelector('#result');
+    const mapElement = document.querySelector('#map');
+    const placeStatus = document.querySelector('#place-status');
+    let map;
+    let editing = false;
+
+    function distanceFrom(origin, place) {
+      const radians = Math.PI / 180;
+      const lat = (place.lat - origin.lat) * radians;
+      const lng = (place.lng - origin.lng) * radians;
+      return Math.sin(lat / 2) ** 2
+        + Math.cos(origin.lat * radians) * Math.cos(place.lat * radians) * Math.sin(lng / 2) ** 2;
+    }
+
+    function removePlace(days, number) {
+      let previous;
+      let nextNumber = 1;
+      const slots = ['오전', '점심', '오후'];
+      return days.map(day => {
+        const remaining = day.places.filter(place => place.number !== number);
+        const ordered = [];
+        while (remaining.length) {
+          const index = previous
+            ? remaining.reduce((closest, place, candidate) =>
+                distanceFrom(previous, place) < distanceFrom(previous, remaining[closest])
+                  ? candidate : closest, 0)
+            : 0;
+          const [place] = remaining.splice(index, 1);
+          previous = place;
+          ordered.push({...place, number: nextNumber++, slot: slots[ordered.length]});
+        }
+        return {...day, places: ordered};
+      });
+    }
+
+    const scheduleElement = document.querySelector('#schedule');
+
+    function showSchedule(days, error, destination) {
+      scheduleElement.replaceChildren();
+      if (map) map.remove();
+      map = undefined;
+      mapElement.hidden = true;
+      const places = days.flatMap(day => day.places);
+      placeStatus.textContent = error || (places.length ? '' : '지도에서 확인한 장소가 없어요.');
+      days.forEach((day, index) => {
+        const heading = document.createElement('h2');
+        heading.textContent = (index + 1) + '일차 · ' + day.date;
+        const list = document.createElement('ul');
+        for (const place of day.places) {
+          const item = document.createElement('li');
+          item.textContent = place.number + '. ' + place.slot + ' · ' + place.name;
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'remove-place';
+          remove.textContent = '삭제';
+          remove.setAttribute('aria-label', place.name + ' 일정에서 삭제');
+          remove.addEventListener('click', () => {
+            if (editing) return;
+            showSchedule(removePlace(days, place.number), error, destination);
+            scheduleElement.querySelector('.remove-place')?.focus();
+            suggestion.textContent = place.name + '을(를) 삭제하고 동선을 다시 계산했어요.';
+          });
+          const replace = document.createElement('button');
+          replace.type = 'button';
+          replace.className = 'remove-place';
+          replace.textContent = '바꾸기';
+          replace.setAttribute('aria-label', place.name + ' 바꾸기');
+          replace.addEventListener('click', () => changePlace(days, place, error, destination));
+          item.append(remove, replace);
+          list.append(item);
+        }
+        if (!day.places.length) {
+          const item = document.createElement('li');
+          item.textContent = '확인된 장소 없음';
+          list.append(item);
+        }
+        scheduleElement.append(heading, list);
+      });
+      if (!places.length) return;
+      if (!window.L) {
+        placeStatus.textContent = '지도 화면을 불러오지 못했어요.';
+        return;
+      }
+      mapElement.hidden = false;
+      map = L.map(mapElement);
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      }).addTo(map);
+      const points = places.map(place => {
+        const point = [place.lat, place.lng];
+        const popup = document.createElement('span');
+        popup.textContent = [place.name, place.address].filter(Boolean).join(' · ');
+        L.marker(point).addTo(map).bindTooltip(String(place.number), {permanent: true, direction: 'top'}).bindPopup(popup);
+        return point;
+      });
+      if (points.length > 1) {
+        L.polyline(points, {color: '#12604c'}).addTo(map);
+        map.fitBounds(points, {padding: [25, 25], maxZoom: 15});
+      } else {
+        map.setView(points[0], 15);
+      }
+    }
+
+    async function changePlace(days, oldPlace, mapError, destination) {
+      const submit = form.querySelector('button');
+      if (editing || submit.disabled) return;
+      const name = window.prompt('새로 방문할 장소 이름을 입력하세요.', '');
+      if (!name?.trim()) return;
+      editing = true;
+      submit.disabled = true;
+      suggestion.textContent = '카카오에서 새 장소를 찾는 중이에요…';
+      try {
+        const response = await fetch('/replace-place', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({destination, name: name.trim()}),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error);
+        const duplicate = days.some(day => day.places.some(place =>
+          place.number !== oldPlace.number && place.lat === data.place.lat && place.lng === data.place.lng));
+        if (duplicate) throw new Error('이미 일정에 있는 장소예요. 다른 장소를 골라주세요.');
+        const updated = days.map(day => ({
+          ...day,
+          places: day.places.map(place => place.number === oldPlace.number ? {...place, ...data.place} : place),
+        }));
+        showSchedule(removePlace(updated, null), mapError, destination);
+        suggestion.textContent = oldPlace.name + '을(를) ' + data.place.name + '(으)로 바꿨어요.';
+      } catch (error) {
+        suggestion.textContent = error.message || '장소 변경에 실패했어요.';
+      } finally {
+        editing = false;
+        submit.disabled = false;
+      }
+    }
+
+    const progressList = document.querySelector('#progress');
+    const progressTitle = document.querySelector('#progress-title');
+
+    function appendProgress(message) {
+      const item = document.createElement('li');
+      item.textContent = message;
+      progressList.append(item);
+    }
+
+    async function readSchedule(response) {
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.error || '요청을 처리하지 못했어요.');
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = '';
+      try {
+        while (true) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          pending += decoder.decode(value, {stream: true});
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          for (const line of lines) {
+            if (!line) continue;
+            const event = JSON.parse(line);
+            if (event.type === 'result') return event;
+            if (event.type === 'error') throw new Error(event.message);
+            if (event.type === 'progress') appendProgress(event.message);
+          }
+        }
+        throw new Error('연결이 끊겨 일정을 받지 못했어요.');
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    }
+
+    const won = new Intl.NumberFormat('ko-KR');
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const trip = new FormData(form);
+      const place = trip.get('destination').trim();
+      const theme = trip.get('theme').trim();
+
+      if (!place || !theme) {
+        result.textContent = '여행지와 선호 테마를 입력해 주세요.';
+        return;
+      }
+
+      const days = Number(trip.get('days'));
+      result.textContent = [
+        '여행지: ' + place,
+        '출발일: ' + trip.get('departure'),
+        '기간: ' + (days - 1) + '박 ' + days + '일',
+        '인원: ' + trip.get('people') + '명',
+        '예산: ' + won.format(Number(trip.get('budget'))) + '원',
+        '취향: ' + theme,
+      ].join(' · ');
+
+      const button = form.querySelector('button');
+      const suggestion = document.querySelector('#suggestion');
+      const sources = document.querySelector('#sources');
+      sources.replaceChildren();
+      progressList.replaceChildren();
+      progressTitle.hidden = false;
+      scheduleElement.replaceChildren();
+      if (map) map.remove();
+      map = undefined;
+      mapElement.hidden = true;
+      placeStatus.textContent = '';
+      button.disabled = true;
+      suggestion.textContent = '검색어를 만들고 웹에서 찾는 중이에요…';
+      try {
+        const response = await fetch('/suggest', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(Object.fromEntries(trip)),
+        });
+        const data = await readSchedule(response);
+        suggestion.textContent = data.results.length
+          ? '검색어: ' + data.query
+          : '검색 결과가 없어요. 여행 취향을 바꿔 다시 검색해 보세요.';
+        showSchedule(data.schedule, data.map_error, String(trip.get("destination")).trim());
+        for (const result of data.results) {
+          const item = document.createElement('li');
+          const link = document.createElement('a');
+          link.href = result.url;
+          link.textContent = result.title;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          item.append(link);
+          sources.append(item);
+        }
+      } catch (error) {
+        suggestion.textContent = error.message || '연결에 실패했어요.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
