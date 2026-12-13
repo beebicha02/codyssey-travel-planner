@@ -42,6 +42,7 @@
     <h2 id="progress-title" hidden>진행 로그</h2>
     <ol id="progress" role="log" aria-labelledby="progress-title"></ol>
     <p id="suggestion" role="status"></p>
+    <p id="budget-summary" role="status"></p>
     <p id="place-status" role="status"></p>
     <section id="schedule" aria-label="날짜별 일정"></section>
     <div id="map" aria-label="검색된 장소 지도" hidden></div>
@@ -66,9 +67,9 @@
     function removePlace(days, number) {
       let previous;
       let nextNumber = 1;
-      const slots = ['오전', '점심', '오후'];
       return days.map(day => {
         const remaining = day.places.filter(place => place.number !== number);
+        const slots = remaining.map(place => place.slot).sort();
         const ordered = [];
         while (remaining.length) {
           const index = previous
@@ -86,12 +87,31 @@
 
     const scheduleElement = document.querySelector('#schedule');
 
-    function showSchedule(days, error, destination) {
+    const budgetSummary = document.querySelector('#budget-summary');
+
+    function summarizeCosts(places, people, budget) {
+      const priced = places.filter(place => Number.isInteger(place.estimated_krw_per_person));
+      const total = priced.reduce((sum, place) => sum + place.estimated_krw_per_person * people, 0);
+      return {total, known: priced.length, unknown: places.length - priced.length, over: total > budget};
+    }
+
+    function showSchedule(days, error, destination, people, budget) {
       scheduleElement.replaceChildren();
       if (map) map.remove();
       map = undefined;
       mapElement.hidden = true;
       const places = days.flatMap(day => day.places);
+      const costs = summarizeCosts(places, people, budget);
+      budgetSummary.textContent = '';
+      if (places.length) {
+        const estimate = costs.known
+          ? people + '인 예상 비용 합계 ' + won.format(costs.total) + '원 / 예산 ' + won.format(budget) + '원'
+          : '예상 비용을 합산할 수 있는 장소가 없어요.';
+        const coverage = costs.unknown ? ' · 비용 미확인 ' + costs.unknown + '곳' : '';
+        const over = costs.over ? ' · 추정한 비용만으로도 예산 초과' : '';
+        budgetSummary.textContent = estimate + coverage + over
+          + ' · AI 추정치 기준이며 숙박비·교통비는 미포함이에요.';
+      }
       placeStatus.textContent = error || (places.length ? '' : '지도에서 확인한 장소가 없어요.');
       days.forEach((day, index) => {
         const heading = document.createElement('h2');
@@ -99,7 +119,10 @@
         const list = document.createElement('ul');
         for (const place of day.places) {
           const item = document.createElement('li');
-          item.textContent = place.number + '. ' + place.slot + ' · ' + place.name;
+          const cost = Number.isInteger(place.estimated_krw_per_person)
+            ? '1인 예상 ' + won.format(place.estimated_krw_per_person) + '원'
+            : '비용 미확인';
+          item.textContent = place.number + '. ' + place.slot + ' · ' + place.name + ' · ' + cost;
           const remove = document.createElement('button');
           remove.type = 'button';
           remove.className = 'remove-place';
@@ -107,7 +130,7 @@
           remove.setAttribute('aria-label', place.name + ' 일정에서 삭제');
           remove.addEventListener('click', () => {
             if (editing) return;
-            showSchedule(removePlace(days, place.number), error, destination);
+            showSchedule(removePlace(days, place.number), error, destination, people, budget);
             scheduleElement.querySelector('.remove-place')?.focus();
             suggestion.textContent = place.name + '을(를) 삭제하고 동선을 다시 계산했어요.';
           });
@@ -116,7 +139,7 @@
           replace.className = 'remove-place';
           replace.textContent = '바꾸기';
           replace.setAttribute('aria-label', place.name + ' 바꾸기');
-          replace.addEventListener('click', () => changePlace(days, place, error, destination));
+          replace.addEventListener('click', () => changePlace(days, place, error, destination, people, budget));
           item.append(remove, replace);
           list.append(item);
         }
@@ -153,7 +176,7 @@
       }
     }
 
-    async function changePlace(days, oldPlace, mapError, destination) {
+    async function changePlace(days, oldPlace, mapError, destination, people, budget) {
       const submit = form.querySelector('button');
       if (editing || submit.disabled) return;
       const name = window.prompt('새로 방문할 장소 이름을 입력하세요.', '');
@@ -174,9 +197,9 @@
         if (duplicate) throw new Error('이미 일정에 있는 장소예요. 다른 장소를 골라주세요.');
         const updated = days.map(day => ({
           ...day,
-          places: day.places.map(place => place.number === oldPlace.number ? {...place, ...data.place} : place),
+          places: day.places.map(place => place.number === oldPlace.number ? {...place, ...data.place, estimated_krw_per_person: null} : place),
         }));
-        showSchedule(removePlace(updated, null), mapError, destination);
+        showSchedule(removePlace(updated, null), mapError, destination, people, budget);
         suggestion.textContent = oldPlace.name + '을(를) ' + data.place.name + '(으)로 바꿨어요.';
       } catch (error) {
         suggestion.textContent = error.message || '장소 변경에 실패했어요.';
@@ -252,6 +275,7 @@
       const suggestion = document.querySelector('#suggestion');
       const sources = document.querySelector('#sources');
       sources.replaceChildren();
+      budgetSummary.textContent = "";
       progressList.replaceChildren();
       progressTitle.hidden = false;
       scheduleElement.replaceChildren();
@@ -271,7 +295,8 @@
         suggestion.textContent = data.results.length
           ? '검색어: ' + data.query
           : '검색 결과가 없어요. 여행 취향을 바꿔 다시 검색해 보세요.';
-        showSchedule(data.schedule, data.map_error, String(trip.get("destination")).trim());
+        showSchedule(data.schedule, data.map_error, String(trip.get('destination')).trim(),
+          Number(trip.get('people')), Number(trip.get('budget')));
         for (const result of data.results) {
           const item = document.createElement('li');
           const link = document.createElement('a');
